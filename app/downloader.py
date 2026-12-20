@@ -344,10 +344,10 @@ def ensure_ios_compatible_mp4(
     cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", str(file_path)]
 
     if needs_video_transcode:
-        # Use `ultrafast` for long AV1/VP9 videos (>= 3 min) to stay safely under iOS Shortcuts' 60s timeout;
-        # use `superfast` CRF 19 for shorter clips for near-lossless sharpness at ~2x speed of `veryfast`.
-        if duration_seconds is not None and duration_seconds >= 180:
-            preset, crf = "ultrafast", "20"
+        # On AWS accounts capped at 3008 MB (~1.7 vCPU), switch to `ultrafast` CRF 19 for videos >= 60s
+        # so even multi-minute 1080p AV1 videos finish well under iOS Shortcuts' 60s request timeout.
+        if duration_seconds is None or duration_seconds >= 60:
+            preset, crf = "ultrafast", "19"
         else:
             preset, crf = "superfast", "19"
         logger.info(

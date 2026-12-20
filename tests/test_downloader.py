@@ -285,7 +285,7 @@ def test_ensure_ios_compatible_mp4_transcodes_av1_to_h264(tmp_path: Path) -> Non
         return _Proc()
 
     with patch("app.downloader.subprocess.run", side_effect=_fake_run):
-        out_path, codec = ensure_ios_compatible_mp4(mp4, str(tmp_path), duration_seconds=60.0)
+        out_path, codec = ensure_ios_compatible_mp4(mp4, str(tmp_path), duration_seconds=30.0)
 
     assert codec == "h264"
     assert out_path.read_bytes() == b"h264-transcoded"
@@ -294,17 +294,17 @@ def test_ensure_ios_compatible_mp4_transcodes_av1_to_h264(tmp_path: Path) -> Non
     assert "-crf" in calls[1] and "19" in calls[1]
     assert "yuv420p" in calls[1]
 
-    # Long video (>= 3 min) automatically switches to `ultrafast` to stay under iOS Shortcuts' 60s timeout
+    # Medium/long video (>= 60s) automatically switches to `ultrafast` CRF 19 to stay under iOS 60s timeout
     mp4_long = tmp_path / "video_long.mp4"
     mp4_long.write_bytes(b"av1-long")
     calls.clear()
     with patch("app.downloader.subprocess.run", side_effect=_fake_run):
-        out_long, codec_long = ensure_ios_compatible_mp4(mp4_long, str(tmp_path), duration_seconds=240.0)
+        out_long, codec_long = ensure_ios_compatible_mp4(mp4_long, str(tmp_path), duration_seconds=90.0)
 
     assert codec_long == "h264"
     assert out_long.read_bytes() == b"h264-transcoded"
     assert "-preset" in calls[1] and "ultrafast" in calls[1]
-    assert "-crf" in calls[1] and "20" in calls[1]
+    assert "-crf" in calls[1] and "19" in calls[1]
 
 
 def test_inspect_media_codecs_parses_ffmpeg_output(tmp_path: Path) -> None:

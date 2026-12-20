@@ -30,6 +30,7 @@ jobs:
       YTDLP_CHANNEL: ${{ github.event.inputs.channel || vars.YTDLP_CHANNEL || 'stable' }}
       ALLOWED_DOMAINS: ${{ vars.ALLOWED_DOMAINS || 'tiktok.com,tiktokv.com,facebook.com,fb.watch,fb.com' }}
       MAX_FILE_SIZE_MB: ${{ vars.MAX_FILE_SIZE_MB || '180' }}
+      MEMORY_SIZE: ${{ vars.MEMORY_SIZE || '3008' }}
 
     steps:
       - name: Validate required secrets
