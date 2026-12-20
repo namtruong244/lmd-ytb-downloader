@@ -103,7 +103,7 @@ Mở ứng dụng **Phím tắt (Shortcuts)** trên iPhone → bấm **`+`** đ�
 2. **Lấy mục từ danh sách** (*Get Item from List*)
    - Lấy **Mục đầu tiên** (*First Item*) từ `URL`
 3. **Lấy nội dung của URL** (*Get Contents of URL*)
-   - **URL**: dán `https://<your-id>.lambda-url.ap-southeast-1.on.aws/download`
+   - **URL**: dán `https://<your-id>.lambda-url.ap-southeast-1.on.aws/download.mp4` *(hoặc `/download` đều được)*
    - Mở rộng mũi tên **`>`**:
      - **Phương thức** (*Method*): **`POST`**
      - **Tiêu đề** (*Headers*) → Thêm tiêu đề mới:
@@ -113,10 +113,11 @@ Mở ứng dụng **Phím tắt (Shortcuts)** trên iPhone → bấm **`+`** đ�
        - Khóa (*Key*): `url`
        - Văn bản (*Text*): chọn biến **`Mục từ danh sách`** (*Item from List*)
 4. **Nếu** (*If*)
-   - Chạm vào biến **`Nội dung của URL`** (*Contents of URL*) → chạm thêm lần nữa để chọn thuộc tính **Phần mở rộng tệp** (*File Extension*).
-   - Điều kiện: **là** (*is*) → nhập **`mp4`**.
+   - Chạm vào biến **`Nội dung của URL`** (*Contents of URL*) → chạm thêm lần nữa để chọn thuộc tính **Kích thước tệp** (*File Size*).
+   - Điều kiện: **lớn hơn** (*is greater than*) → nhập **`2`** (**KB**). *(JSON lỗi của server luôn < 1 KB, còn video MP4 luôn >> 2 KB — chính xác 100% trên mọi phiên bản/ngôn ngữ iOS!)*
 5. *(Bên trong nhánh **Nếu** / If)*:
-   - **Lưu vào album ảnh** (*Save to Photo Album*): lưu **`Nội dung của URL`** (*Contents of URL*) vào **Gần đây** (*Recents*).
+   - **Đặt tên** (*Set Name*): đặt tên **`Nội dung của URL`** thành **`video.mp4`** *(mở mũi tên `>`, tắt "Không bao gồm phần mở rộng tệp" để chắc chắn giữ đuôi `.mp4`)*.
+   - **Lưu vào album ảnh** (*Save to Photo Album*): lưu **`Mục đã đổi tên`** (*Renamed Item*) vào **Gần đây** (*Recents*).
    - **Hiển thị thông báo** (*Show Notification*): `Đã lưu video vào Ảnh!`
 6. *(Bên trong nhánh **Nếu không** / Otherwise — hiển thị thông báo lỗi rõ ràng)*:
    - **Lấy giá trị từ điển** (*Get Dictionary Value*): lấy **Giá trị** (*Value*) cho khóa **`error`** trong **`Nội dung của URL`** (*Contents of URL*).

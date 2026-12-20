@@ -3,9 +3,11 @@ from __future__ import annotations
 import base64
 import binascii
 import gzip
+import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -18,18 +20,30 @@ from yt_dlp.utils import DownloadError as YtdlpDownloadError
 from app.config import Settings
 from app.url_utils import detect_platform
 
-# Prioritize H.264 (avc1) + AAC (mp4a) in MP4 for 100% compatibility with iOS Photos.
-# Avoids VP9/AV1/Opus/hev1 playback errors when saving directly to iPhone Camera Roll.
+logger = logging.getLogger("video-downloader")
+
+# Prioritize H.264 (avc1 / h264) + AAC (mp4a / aac) in MP4 for 100% compatibility with iOS Photos.
+# Critically: Facebook DASH streams are often AV1 (av01) which iOS Photos rejects, while Facebook's
+# progressive `hd`/`sd` formats are native H.264 (avc1) even though yt-dlp marks their codec unknown.
 IOS_FORMAT_SELECTOR = (
     "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
     "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
     "best[vcodec^=avc1][acodec^=mp4a][ext=mp4]/"
+    "best[vcodec=h264][acodec=aac][ext=mp4]/"
+    "best[vcodec=h264][ext=mp4]/"
+    "best[vcodec^=avc1][ext=mp4]/"
+    "hd/"
     "bestvideo[vcodec^=hvc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
-    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+    "best[vcodec^=hvc1][ext=mp4]/"
+    "best[ext=mp4][vcodec!^=av01][vcodec!^=vp][vcodec!^=hev1][vcodec!=h265][vcodec!=bytevc2]/"
+    "bestvideo[ext=mp4][vcodec!^=av01][vcodec!^=vp][vcodec!^=hev1][vcodec!=h265][vcodec!=bytevc2]+bestaudio[ext=m4a]/"
+    "sd/"
     "best[ext=mp4]/best"
 )
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*?:\s*Video:\s*([a-zA-Z0-9_]+)(.*)")
+_AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*?:\s*Audio:\s*([a-zA-Z0-9_]+)")
 
 
 class VideoDownloadError(Exception):
@@ -54,6 +68,7 @@ class DownloadedVideo:
     platform: str
     size_bytes: int
     duration_seconds: float | None = None
+    video_codec: str = "unknown"
 
 
 def cleanup_stale_workdirs(work_dir: str, max_age_seconds: int) -> int:
@@ -267,6 +282,103 @@ def _find_downloaded_media(tmpdir: Path, info: dict[str, Any] | None) -> Path | 
     return None
 
 
+def resolve_ffmpeg_executable(ffmpeg_location: str | None) -> str | None:
+    if not ffmpeg_location:
+        return None
+    candidate = Path(ffmpeg_location)
+    if candidate.is_file():
+        return str(candidate)
+    exe = candidate / "ffmpeg"
+    return str(exe) if exe.is_file() else None
+
+
+def inspect_media_codecs(file_path: Path, ffmpeg_exe: str) -> tuple[str, str, str]:
+    """Return (video_codec, video_details, audio_codec) probed via `ffmpeg -i`."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", str(file_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ("unknown", "", "")
+
+    stderr = proc.stderr or ""
+    vcodec, vdetails, acodec = "unknown", "", ""
+    vm = _VIDEO_STREAM_RE.search(stderr)
+    if vm:
+        vcodec = vm.group(1).lower()
+        vdetails = vm.group(2).lower()
+    am = _AUDIO_STREAM_RE.search(stderr)
+    if am:
+        acodec = am.group(1).lower()
+    return (vcodec, vdetails, acodec)
+
+
+def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> tuple[Path, str]:
+    """Guarantee the output MP4 uses a codec iOS Photos can import (H.264 or hvc1 HEVC + AAC).
+
+    - H.264 + AAC (or no audio): untouched (zero overhead).
+    - HEVC tagged `hev1` (common on TikTok): fast lossless retag to `hvc1` (~0.2s).
+    - AV1 / VP9 / VP8 (common on Facebook DASH): transcode to H.264 yuv420p + AAC.
+    """
+    ffmpeg_exe = resolve_ffmpeg_executable(ffmpeg_location)
+    if not ffmpeg_exe:
+        return file_path, "unknown"
+
+    vcodec, vdetails, acodec = inspect_media_codecs(file_path, ffmpeg_exe)
+    audio_needs_transcode = bool(acodec) and acodec not in {"aac"}
+    needs_hevc_retag = vcodec == "hevc" and "hvc1" not in vdetails
+    needs_video_transcode = vcodec not in {"h264", "hevc", "unknown"}
+
+    if not needs_video_transcode and not needs_hevc_retag and not audio_needs_transcode:
+        return file_path, vcodec
+
+    out_path = file_path.with_name("video_ios.mp4")
+    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(file_path)]
+
+    if needs_video_transcode:
+        logger.info("Transcoding %s -> h264 for iOS Photos compatibility", vcodec)
+        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"])
+        target_codec = "h264"
+    elif needs_hevc_retag:
+        logger.info("Retagging hevc (%s) -> hvc1 for iOS Photos compatibility", vdetails.strip()[:40])
+        cmd.extend(["-c:v", "copy", "-tag:v", "hvc1"])
+        target_codec = "hevc(hvc1)"
+    else:
+        cmd.extend(["-c:v", "copy"])
+        target_codec = vcodec
+
+    if audio_needs_transcode:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+    elif acodec:
+        cmd.extend(["-c:a", "copy"])
+
+    cmd.extend(["-movflags", "+faststart", str(out_path)])
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise VideoDownloadError(
+            "Video cần chuyển mã sang H.264 cho iPhone nhưng quá thời gian xử lý.",
+            code="TRANSCODE_TIMEOUT",
+            status_code=504,
+        ) from exc
+
+    if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return out_path, target_codec
+
+    logger.warning("ffmpeg iOS compatibility step failed (rc=%s): %s", proc.returncode, (proc.stderr or "")[:200])
+    out_path.unlink(missing_ok=True)
+    return file_path, vcodec
+
+
 def download_video(url: str, settings: Settings) -> DownloadedVideo:
     """Download a Facebook/TikTok video into an isolated temp directory and return its metadata.
 
@@ -302,6 +414,8 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
                 status_code=422,
             )
 
+        file_path, video_codec = ensure_ios_compatible_mp4(file_path, ffmpeg_location)
+
         size_bytes = file_path.stat().st_size
         if size_bytes == 0:
             raise VideoDownloadError("File video tải về bị rỗng (0 byte).", code="EMPTY_FILE", status_code=422)
@@ -326,6 +440,7 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
             platform=platform,
             size_bytes=size_bytes,
             duration_seconds=float(duration) if isinstance(duration, (int, float)) else None,
+            video_codec=video_codec,
         )
     except _SizeLimitExceeded as exc:
         shutil.rmtree(tmpdir, ignore_errors=True)

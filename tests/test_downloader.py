@@ -17,6 +17,8 @@ from app.downloader import (
     build_ydl_opts,
     cleanup_stale_workdirs,
     download_video,
+    ensure_ios_compatible_mp4,
+    inspect_media_codecs,
     make_safe_mp4_filename,
     prepare_cookies_file,
 )
@@ -195,3 +197,112 @@ def test_download_video_maps_login_error_and_cleans_up(tmp_path: Path) -> None:
     assert exc_info.value.code == "AUTH_REQUIRED"
     assert exc_info.value.status_code == 422
     assert list(tmp_path.glob("dl-*")) == []
+
+
+def test_ensure_ios_compatible_mp4_passthrough_for_h264_aac(tmp_path: Path) -> None:
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_text("#!/bin/sh\n")
+    mp4 = tmp_path / "video.mp4"
+    mp4.write_bytes(b"h264-bytes")
+
+    probe_stderr = (
+        "  Stream #0:0[0x1]: Video: h264 (High) (avc1 / 0x31637661), yuv420p\n"
+        "  Stream #0:1[0x2]: Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz\n"
+    )
+
+    class _Proc:
+        returncode = 1
+        stderr = probe_stderr
+
+    with patch("app.downloader.subprocess.run", return_value=_Proc()) as mock_run:
+        out_path, codec = ensure_ios_compatible_mp4(mp4, str(tmp_path))
+
+    assert out_path == mp4
+    assert codec == "h264"
+    assert mock_run.call_count == 1  # probe only, zero re-encode
+
+
+def test_ensure_ios_compatible_mp4_retags_hev1_to_hvc1(tmp_path: Path) -> None:
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_text("#!/bin/sh\n")
+    mp4 = tmp_path / "video.mp4"
+    mp4.write_bytes(b"hev1-bytes")
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> object:
+        calls.append(cmd)
+
+        class _Proc:
+            returncode = 0
+            stderr = ""
+
+        if len(calls) == 1:
+            _Proc.returncode = 1
+            _Proc.stderr = (
+                "  Stream #0:0: Video: hevc (Main) (hev1 / 0x31766568), yuv420p\n"
+                "  Stream #0:1: Audio: aac (LC), 44100 Hz\n"
+            )
+            return _Proc()
+        Path(cmd[-1]).write_bytes(b"hvc1-retagged")
+        return _Proc()
+
+    with patch("app.downloader.subprocess.run", side_effect=_fake_run):
+        out_path, codec = ensure_ios_compatible_mp4(mp4, str(tmp_path))
+
+    assert codec == "hevc(hvc1)"
+    assert out_path.name == "video_ios.mp4"
+    assert out_path.read_bytes() == b"hvc1-retagged"
+    assert "-tag:v" in calls[1] and "hvc1" in calls[1]
+    assert "-c:v" in calls[1] and "copy" in calls[1]
+
+
+def test_ensure_ios_compatible_mp4_transcodes_av1_to_h264(tmp_path: Path) -> None:
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_text("#!/bin/sh\n")
+    mp4 = tmp_path / "video.mp4"
+    mp4.write_bytes(b"av1-bytes")
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> object:
+        calls.append(cmd)
+
+        class _Proc:
+            returncode = 0
+            stderr = ""
+
+        if len(calls) == 1:
+            _Proc.returncode = 1
+            _Proc.stderr = (
+                "  Stream #0:0: Video: av1 (Main) (av01 / 0x31307661), yuv420p\n"
+                "  Stream #0:1: Audio: aac (HE-AAC), 48000 Hz\n"
+            )
+            return _Proc()
+        Path(cmd[-1]).write_bytes(b"h264-transcoded")
+        return _Proc()
+
+    with patch("app.downloader.subprocess.run", side_effect=_fake_run):
+        out_path, codec = ensure_ios_compatible_mp4(mp4, str(tmp_path))
+
+    assert codec == "h264"
+    assert out_path.read_bytes() == b"h264-transcoded"
+    assert "libx264" in calls[1]
+    assert "yuv420p" in calls[1]
+
+
+def test_inspect_media_codecs_parses_ffmpeg_output(tmp_path: Path) -> None:
+    class _Proc:
+        returncode = 1
+        stderr = (
+            "Input #0, mov,mp4:\n"
+            "  Stream #0:0[0x1](und): Video: av1 (Main) (av01 / 0x31307661)\n"
+            "  Stream #0:1[0x2](und): Audio: opus (Opus / 0x7375704F)\n"
+        )
+
+    with patch("app.downloader.subprocess.run", return_value=_Proc()):
+        vcodec, vdetails, acodec = inspect_media_codecs(tmp_path / "a.mp4", "/opt/bin/ffmpeg")
+
+    assert vcodec == "av1"
+    assert "av01" in vdetails
+    assert acodec == "opus"

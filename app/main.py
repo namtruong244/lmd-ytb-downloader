@@ -149,9 +149,10 @@ async def download_endpoint(request: Request) -> Response:
         return _error_response(str(exc), code=exc.code, status_code=exc.status_code)
 
     logger.info(
-        "Streaming %s (%s, %.2f MB)",
+        "Streaming %s (%s, codec=%s, %.2f MB)",
         video.filename,
         video.platform,
+        video.video_codec,
         video.size_bytes / (1024 * 1024),
     )
 
@@ -160,6 +161,7 @@ async def download_endpoint(request: Request) -> Response:
         "Content-Length": str(video.size_bytes),
         "Cache-Control": "no-store",
         "X-Video-Platform": video.platform,
+        "X-Video-Codec": video.video_codec,
         "X-Video-Filename": video.filename,
     }
     if video.title:
@@ -178,6 +180,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/", health, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
         Route("/download", download_endpoint, methods=["POST", "GET"]),
+        Route("/download.mp4", download_endpoint, methods=["POST", "GET"]),
         Route("/api/download", download_endpoint, methods=["POST", "GET"]),
     ]
     application = Starlette(debug=False, routes=routes)
