@@ -22,24 +22,20 @@ from app.url_utils import detect_platform
 
 logger = logging.getLogger("video-downloader")
 
-# Prioritize H.264 (avc1 / h264) + AAC (mp4a / aac) in MP4 for 100% compatibility with iOS Photos.
-# Critically: Facebook DASH streams are often AV1 (av01) which iOS Photos rejects, while Facebook's
-# progressive `hd`/`sd` formats are native H.264 (avc1) even though yt-dlp marks their codec unknown.
-IOS_FORMAT_SELECTOR = (
-    "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
-    "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-    "best[vcodec^=avc1][acodec^=mp4a][ext=mp4]/"
-    "best[vcodec=h264][acodec=aac][ext=mp4]/"
-    "best[vcodec=h264][ext=mp4]/"
-    "best[vcodec^=avc1][ext=mp4]/"
-    "hd/"
-    "bestvideo[vcodec^=hvc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
-    "best[vcodec^=hvc1][ext=mp4]/"
-    "best[ext=mp4][vcodec!^=av01][vcodec!^=vp][vcodec!^=hev1][vcodec!=h265][vcodec!=bytevc2]/"
-    "bestvideo[ext=mp4][vcodec!^=av01][vcodec!^=vp][vcodec!^=hev1][vcodec!=h265][vcodec!=bytevc2]+bestaudio[ext=m4a]/"
-    "sd/"
-    "best[ext=mp4]/best"
-)
+# Always select the highest resolution & bitrate stream available (4K/2K/1080p, 60fps).
+# Prefer H.264 / HEVC only as a tie-breaker at the same resolution; if the best quality stream
+# is AV1/VP9 (common on Facebook 1080p/2K Reels) or hev1 (TikTok), `ensure_ios_compatible_mp4`
+# converts/retags it via ffmpeg so iOS Photos saves full resolution cleanly.
+IOS_FORMAT_SELECTOR = "bestvideo+bestaudio/best"
+IOS_FORMAT_SORT = [
+    "res",
+    "fps",
+    "vcodec:h264,h265,av01,vp9",
+    "vbr",
+    "acodec:aac,mp4a",
+    "abr",
+    "ext:mp4:m4a",
+]
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*?:\s*Video:\s*([a-zA-Z0-9_]+)(.*)")
@@ -69,6 +65,7 @@ class DownloadedVideo:
     size_bytes: int
     duration_seconds: float | None = None
     video_codec: str = "unknown"
+    resolution: str = ""
 
 
 def cleanup_stale_workdirs(work_dir: str, max_age_seconds: int) -> int:
@@ -215,6 +212,7 @@ def build_ydl_opts(
 
     opts: dict[str, Any] = {
         "format": IOS_FORMAT_SELECTOR,
+        "format_sort": list(IOS_FORMAT_SORT),
         "merge_output_format": "mp4",
         "outtmpl": str(tmpdir / "video.%(ext)s"),
         "noplaylist": True,
@@ -340,8 +338,8 @@ def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> t
     cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(file_path)]
 
     if needs_video_transcode:
-        logger.info("Transcoding %s -> h264 for iOS Photos compatibility", vcodec)
-        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"])
+        logger.info("Transcoding %s -> h264 (CRF 18) for iOS Photos compatibility", vcodec)
+        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"])
         target_codec = "h264"
     elif needs_hevc_retag:
         logger.info("Retagging hevc (%s) -> hvc1 for iOS Photos compatibility", vdetails.strip()[:40])
@@ -352,14 +350,14 @@ def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> t
         target_codec = vcodec
 
     if audio_needs_transcode:
-        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
     elif acodec:
         cmd.extend(["-c:a", "copy"])
 
     cmd.extend(["-movflags", "+faststart", str(out_path)])
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240, check=False)
     except subprocess.TimeoutExpired as exc:
         raise VideoDownloadError(
             "Video cần chuyển mã sang H.264 cho iPhone nhưng quá thời gian xử lý.",
@@ -431,6 +429,9 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
         video_id = info.get("id") if isinstance(info, dict) else None
         title = (info.get("title") or "").strip() if isinstance(info, dict) else ""
         duration = info.get("duration") if isinstance(info, dict) else None
+        resolution = str(info.get("resolution") or "").strip() if isinstance(info, dict) else ""
+        if not resolution and isinstance(info, dict) and info.get("width") and info.get("height"):
+            resolution = f"{info['width']}x{info['height']}"
 
         return DownloadedVideo(
             file_path=file_path,
@@ -441,6 +442,7 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
             size_bytes=size_bytes,
             duration_seconds=float(duration) if isinstance(duration, (int, float)) else None,
             video_codec=video_codec,
+            resolution=resolution,
         )
     except _SizeLimitExceeded as exc:
         shutil.rmtree(tmpdir, ignore_errors=True)

@@ -149,9 +149,10 @@ async def download_endpoint(request: Request) -> Response:
         return _error_response(str(exc), code=exc.code, status_code=exc.status_code)
 
     logger.info(
-        "Streaming %s (%s, codec=%s, %.2f MB)",
+        "Streaming %s (%s, res=%s, codec=%s, %.2f MB)",
         video.filename,
         video.platform,
+        video.resolution or "unknown",
         video.video_codec,
         video.size_bytes / (1024 * 1024),
     )
@@ -164,6 +165,8 @@ async def download_endpoint(request: Request) -> Response:
         "X-Video-Codec": video.video_codec,
         "X-Video-Filename": video.filename,
     }
+    if video.resolution:
+        headers["X-Video-Resolution"] = video.resolution
     if video.title:
         headers["X-Video-Title"] = quote(video.title, safe="")
 

@@ -13,6 +13,7 @@ from yt_dlp.utils import DownloadError as YtdlpDownloadError
 from app.config import Settings
 from app.downloader import (
     IOS_FORMAT_SELECTOR,
+    IOS_FORMAT_SORT,
     VideoDownloadError,
     build_ydl_opts,
     cleanup_stale_workdirs,
@@ -95,6 +96,7 @@ def test_build_ydl_opts_sets_ios_format_and_ffmpeg(tmp_path: Path) -> None:
         ffmpeg_location="/opt/bin",
     )
     assert opts["format"] == IOS_FORMAT_SELECTOR
+    assert opts["format_sort"] == IOS_FORMAT_SORT
     assert opts["merge_output_format"] == "mp4"
     assert opts["ffmpeg_location"] == "/opt/bin"
     assert opts["proxy"] == "http://127.0.0.1:8888"
@@ -288,6 +290,7 @@ def test_ensure_ios_compatible_mp4_transcodes_av1_to_h264(tmp_path: Path) -> Non
     assert codec == "h264"
     assert out_path.read_bytes() == b"h264-transcoded"
     assert "libx264" in calls[1]
+    assert "-crf" in calls[1] and "18" in calls[1]
     assert "yuv420p" in calls[1]
 
 
