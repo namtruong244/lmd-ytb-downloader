@@ -150,9 +150,9 @@ def _map_ytdlp_error(exc: Exception) -> VideoDownloadError:
     raw = str(exc)
     lower = raw.lower()
 
-    if any(tok in lower for tok in ("login", "cookie", "sign in", "registered users", "private", "age-restricted")):
+    if any(tok in lower for tok in ("login", "cookie", "sign in", "registered users", "private", "age-restricted", "comfortable for some audiences")):
         return VideoDownloadError(
-            "Video yêu cầu đăng nhập hoặc ở chế độ riêng tư. Hãy cấu hình COOKIES_B64 nếu cần tải video Facebook riêng tư/nhóm.",
+            "Video yêu cầu đăng nhập (giới hạn độ tuổi 18+ hoặc riêng tư). Hãy cấu hình Secret COOKIES_B64 cho TikTok/Facebook rồi deploy lại.",
             code="AUTH_REQUIRED",
             status_code=422,
         )
