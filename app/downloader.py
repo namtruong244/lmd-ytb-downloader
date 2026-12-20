@@ -1,0 +1,345 @@
+from __future__ import annotations
+
+import base64
+import binascii
+import gzip
+import os
+import re
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yt_dlp
+from yt_dlp.utils import DownloadError as YtdlpDownloadError
+
+from app.config import Settings
+from app.url_utils import detect_platform
+
+# Prioritize H.264 (avc1) + AAC (mp4a) in MP4 for 100% compatibility with iOS Photos.
+# Avoids VP9/AV1/Opus/hev1 playback errors when saving directly to iPhone Camera Roll.
+IOS_FORMAT_SELECTOR = (
+    "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
+    "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+    "best[vcodec^=avc1][acodec^=mp4a][ext=mp4]/"
+    "bestvideo[vcodec^=hvc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
+    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+    "best[ext=mp4]/best"
+)
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class VideoDownloadError(Exception):
+    """Structured error raised during video extraction or download."""
+
+    def __init__(self, message: str, *, code: str = "DOWNLOAD_FAILED", status_code: int = 422) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+class _SizeLimitExceeded(Exception):
+    """Internal exception raised by yt-dlp progress hook when file exceeds limit."""
+
+
+@dataclass(frozen=True)
+class DownloadedVideo:
+    file_path: Path
+    tmpdir: Path
+    filename: str
+    title: str
+    platform: str
+    size_bytes: int
+    duration_seconds: float | None = None
+
+
+def cleanup_stale_workdirs(work_dir: str, max_age_seconds: int) -> int:
+    """Remove orphaned dl-* temp directories left behind by timed-out Lambda runs."""
+    removed = 0
+    base = Path(work_dir)
+    if not base.is_dir():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    for entry in base.iterdir():
+        if not entry.name.startswith("dl-") or not entry.is_dir():
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def resolve_ffmpeg_location() -> str | None:
+    """Locate ffmpeg in AWS Lambda layer (/opt/bin) or system PATH."""
+    layer_bin = Path("/opt/bin/ffmpeg")
+    if layer_bin.is_file():
+        return str(layer_bin.parent)
+    found = shutil.which("ffmpeg")
+    if found:
+        return str(Path(found).parent)
+    return None
+
+
+def prepare_cookies_file(settings: Settings, tmpdir: Path) -> Path | None:
+    """Materialize an isolated cookies.txt inside tmpdir if configured."""
+    target = tmpdir / "cookies.txt"
+
+    if settings.cookies_b64:
+        try:
+            raw = base64.b64decode(settings.cookies_b64, validate=False)
+            if raw.startswith(b"\x1f\x8b"):
+                raw = gzip.decompress(raw)
+        except (binascii.Error, OSError, EOFError) as exc:
+            raise VideoDownloadError(
+                "Biến môi trường COOKIES_B64 không hợp lệ (không giải mã được base64/gzip).",
+                code="INVALID_COOKIES",
+                status_code=500,
+            ) from exc
+
+        target.write_bytes(raw)
+        os.chmod(target, 0o600)
+        return target
+
+    if settings.cookies_file:
+        source = Path(settings.cookies_file)
+        if source.is_file():
+            shutil.copyfile(source, target)
+            os.chmod(target, 0o600)
+            return target
+
+    return None
+
+
+def make_safe_mp4_filename(platform: str, video_id: str | None, title: str | None) -> str:
+    """Build an ASCII-safe .mp4 filename so iOS Shortcuts reliably sees File Extension = mp4."""
+    parts = [platform or "video"]
+    if video_id:
+        clean_id = _SAFE_FILENAME_RE.sub("", str(video_id))[:32]
+        if clean_id:
+            parts.append(clean_id)
+    elif title:
+        clean_title = _SAFE_FILENAME_RE.sub("_", title).strip("._-")[:40]
+        if clean_title:
+            parts.append(clean_title)
+    else:
+        parts.append(str(int(time.time())))
+
+    stem = "_".join(parts)[:64]
+    return f"{stem}.mp4"
+
+
+def _map_ytdlp_error(exc: Exception) -> VideoDownloadError:
+    raw = str(exc)
+    lower = raw.lower()
+
+    if any(tok in lower for tok in ("login", "cookie", "sign in", "registered users", "private", "age-restricted")):
+        return VideoDownloadError(
+            "Video yêu cầu đăng nhập hoặc ở chế độ riêng tư. Hãy cấu hình COOKIES_B64 nếu cần tải video Facebook riêng tư/nhóm.",
+            code="AUTH_REQUIRED",
+            status_code=422,
+        )
+
+    if any(tok in lower for tok in ("403", "429", "too many requests", "captcha", "blocked", "rate limit")):
+        return VideoDownloadError(
+            "Facebook/TikTok đang tạm chặn yêu cầu từ server (403/429). Hãy thử lại sau, cập nhật yt-dlp hoặc thêm COOKIES_B64.",
+            code="UPSTREAM_BLOCKED",
+            status_code=502,
+        )
+
+    if any(tok in lower for tok in ("timed out", "timeout", "connection reset", "name or service not known", "temporary failure")):
+        return VideoDownloadError(
+            "Kết nối tới Facebook/TikTok bị gián đoạn hoặc timeout. Vui lòng thử lại.",
+            code="UPSTREAM_TIMEOUT",
+            status_code=504,
+        )
+
+    if any(tok in lower for tok in ("max-filesize", "larger than", "file is larger")):
+        return VideoDownloadError(
+            "Video vượt quá giới hạn dung lượng cho phép của AWS Lambda.",
+            code="FILE_TOO_LARGE",
+            status_code=413,
+        )
+
+    if any(tok in lower for tok in ("not exist", "unavailable", "removed", "404", "no video formats", "unsupported url", "cannot parse")):
+        return VideoDownloadError(
+            "Không tìm thấy video tại đường dẫn này (link sai, bài viết không có video hoặc đã bị xóa).",
+            code="VIDEO_NOT_FOUND",
+            status_code=404,
+        )
+
+    short_detail = raw.strip().splitlines()[-1][:200] if raw.strip() else "Lỗi không xác định"
+    return VideoDownloadError(
+        f"Không thể tải video: {short_detail}",
+        code="DOWNLOAD_FAILED",
+        status_code=422,
+    )
+
+
+def build_ydl_opts(
+    *,
+    tmpdir: Path,
+    settings: Settings,
+    cookies_path: Path | None,
+    ffmpeg_location: str | None,
+) -> dict[str, Any]:
+    max_bytes = settings.max_file_size_bytes
+
+    def _progress_hook(status: dict[str, Any]) -> None:
+        if status.get("status") != "downloading":
+            return
+        downloaded = status.get("downloaded_bytes") or 0
+        total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
+        if downloaded > max_bytes or total > max_bytes:
+            raise _SizeLimitExceeded(f"Video vượt quá giới hạn {settings.max_file_size_mb} MB.")
+
+    opts: dict[str, Any] = {
+        "format": IOS_FORMAT_SELECTOR,
+        "merge_output_format": "mp4",
+        "outtmpl": str(tmpdir / "video.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "cachedir": False,
+        "restrictfilenames": True,
+        "socket_timeout": settings.socket_timeout_seconds,
+        "retries": 2,
+        "fragment_retries": 2,
+        "concurrent_fragment_downloads": 4,
+        "max_filesize": max_bytes,
+        "progress_hooks": [_progress_hook],
+    }
+
+    if ffmpeg_location:
+        opts["ffmpeg_location"] = ffmpeg_location
+        opts["postprocessors"] = [
+            {
+                "key": "FFmpegVideoRemuxer",
+                "preferedformat": "mp4",
+            }
+        ]
+        opts["postprocessor_args"] = {
+            "merger": ["-movflags", "+faststart"],
+            "videoremuxer": ["-movflags", "+faststart"],
+        }
+
+    if cookies_path:
+        opts["cookiefile"] = str(cookies_path)
+
+    if settings.proxy_url:
+        opts["proxy"] = settings.proxy_url
+
+    return opts
+
+
+def _find_downloaded_media(tmpdir: Path, info: dict[str, Any] | None) -> Path | None:
+    if isinstance(info, dict):
+        requested = info.get("requested_downloads")
+        if isinstance(requested, list):
+            for item in requested:
+                fp = item.get("filepath") if isinstance(item, dict) else None
+                if fp and Path(fp).is_file():
+                    return Path(fp)
+
+    # Prefer final merged .mp4, fallback to largest non-cookie, non-partial media file
+    mp4_files = sorted(
+        (p for p in tmpdir.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    if mp4_files:
+        return mp4_files[0]
+
+    candidates = [
+        p
+        for p in tmpdir.iterdir()
+        if p.is_file()
+        and p.name != "cookies.txt"
+        and not p.name.endswith((".part", ".ytdl", ".temp"))
+    ]
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_size)
+    return None
+
+
+def download_video(url: str, settings: Settings) -> DownloadedVideo:
+    """Download a Facebook/TikTok video into an isolated temp directory and return its metadata.
+
+    The caller is responsible for removing `result.tmpdir` once streaming completes.
+    """
+    cleanup_stale_workdirs(settings.work_dir, settings.stale_tmp_max_age_seconds)
+    os.makedirs(settings.work_dir, exist_ok=True)
+    tmpdir = Path(tempfile.mkdtemp(prefix="dl-", dir=settings.work_dir))
+
+    try:
+        cookies_path = prepare_cookies_file(settings, tmpdir)
+        ffmpeg_location = resolve_ffmpeg_location()
+        ydl_opts = build_ydl_opts(
+            tmpdir=tmpdir,
+            settings=settings,
+            cookies_path=cookies_path,
+            ffmpeg_location=ffmpeg_location,
+        )
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        # Handle playlist/carousel wrapper (e.g., Facebook post with video entry)
+        if isinstance(info, dict) and "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            info = entries[0] if entries else info
+
+        file_path = _find_downloaded_media(tmpdir, info)
+        if not file_path or not file_path.is_file():
+            raise VideoDownloadError(
+                "Tải xong nhưng không tìm thấy file video đầu ra (có thể video vượt quá giới hạn dung lượng hoặc không hỗ trợ).",
+                code="OUTPUT_MISSING",
+                status_code=422,
+            )
+
+        size_bytes = file_path.stat().st_size
+        if size_bytes == 0:
+            raise VideoDownloadError("File video tải về bị rỗng (0 byte).", code="EMPTY_FILE", status_code=422)
+
+        if size_bytes > settings.max_file_size_bytes:
+            raise VideoDownloadError(
+                f"Video có dung lượng {size_bytes / (1024 * 1024):.1f} MB, vượt giới hạn {settings.max_file_size_mb} MB của AWS Lambda.",
+                code="FILE_TOO_LARGE",
+                status_code=413,
+            )
+
+        platform = detect_platform(url)
+        video_id = info.get("id") if isinstance(info, dict) else None
+        title = (info.get("title") or "").strip() if isinstance(info, dict) else ""
+        duration = info.get("duration") if isinstance(info, dict) else None
+
+        return DownloadedVideo(
+            file_path=file_path,
+            tmpdir=tmpdir,
+            filename=make_safe_mp4_filename(platform, video_id, title),
+            title=title[:180],
+            platform=platform,
+            size_bytes=size_bytes,
+            duration_seconds=float(duration) if isinstance(duration, (int, float)) else None,
+        )
+    except _SizeLimitExceeded as exc:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise VideoDownloadError(str(exc), code="FILE_TOO_LARGE", status_code=413) from exc
+    except VideoDownloadError:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+    except YtdlpDownloadError as exc:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise _map_ytdlp_error(exc) from exc
+    except Exception as exc:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise VideoDownloadError(
+            f"Lỗi hệ thống khi xử lý video: {type(exc).__name__}",
+            code="INTERNAL_ERROR",
+            status_code=500,
+        ) from exc

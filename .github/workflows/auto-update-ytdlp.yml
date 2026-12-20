@@ -1,0 +1,178 @@
+name: Auto-update yt-dlp on AWS Lambda
+
+on:
+  schedule:
+    # Chạy tự động mỗi ngày lúc 03:00 sáng giờ Việt Nam (20:00 UTC)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Kênh yt-dlp (stable = bản ổn định, nightly = bản vá mới nhất mỗi đêm)"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - nightly
+      force:
+        description: "Bắt buộc build & deploy lại dù version yt-dlp chưa đổi"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-update-ytdlp
+  cancel-in-progress: true
+
+jobs:
+  update-lambda:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+      FUNCTION_NAME: ${{ vars.FUNCTION_NAME || 'ios-video-downloader' }}
+      YTDLP_CHANNEL: ${{ github.event.inputs.channel || vars.YTDLP_CHANNEL || 'stable' }}
+      FORCE_UPDATE: ${{ github.event.inputs.force || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check PyPI version and repo activity age
+        id: check
+        env:
+          LAMBDA_FUNCTION_URL: ${{ secrets.LAMBDA_FUNCTION_URL }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          import urllib.request
+
+          channel = os.environ.get("YTDLP_CHANNEL", "stable").strip().lower()
+          force = os.environ.get("FORCE_UPDATE", "false").strip().lower() == "true"
+          health_base = os.environ.get("LAMBDA_FUNCTION_URL", "").strip().rstrip("/")
+
+          # 1. Fetch latest yt-dlp version from PyPI
+          with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=20) as resp:
+              pypi = json.load(resp)
+
+          if channel == "nightly":
+              releases = list(pypi.get("releases", {}).keys())
+              def ver_key(v: str):
+                  return [int(x) for x in re.findall(r"\d+", v)]
+              valid = [v for v in releases if pypi["releases"].get(v)]
+              latest = max(valid, key=ver_key)
+          else:
+              latest = pypi["info"]["version"]
+
+          # 2. Fetch current version running on Lambda /health (fallback to .ytdlp-version)
+          current = ""
+          if health_base:
+              try:
+                  with urllib.request.urlopen(f"{health_base}/health", timeout=25) as resp:
+                      health = json.load(resp)
+                  current = str(health.get("yt_dlp_pkg_version") or health.get("yt_dlp_version") or "")
+              except Exception as exc:
+                  print(f"Warning: could not fetch /health ({exc}); checking .ytdlp-version.")
+
+          if not current and os.path.isfile(".ytdlp-version"):
+              with open(".ytdlp-version", encoding="utf-8") as fh:
+                  first_line = fh.readline().strip()
+                  if first_line:
+                      current = first_line
+
+          # 3. Check age of last Git commit so Public repos never hit GitHub's 60-day cron pause
+          last_commit_ts = int(
+              subprocess.check_output(["git", "log", "-1", "--format=%ct"], text=True).strip()
+          )
+          age_days = (time.time() - last_commit_ts) / 86400.0
+
+          norm = lambda s: re.sub(r"\.dev\d+$", "", s.strip())
+          should_update = force or not current or norm(current) != norm(latest)
+
+          # Commit policy:
+          # - On stable update: record version right away (~1-2 commits/month)
+          # - On nightly update: throttle commits to at most once every 7 days
+          # - Even with no update: push a keep-alive commit after 45 days to reset GitHub's 60-day timer
+          should_commit = (
+              (should_update and (channel != "nightly" or age_days >= 7.0))
+              or age_days >= 45.0
+          )
+
+          print(f"Channel          : {channel}")
+          print(f"Current          : {current or '(unknown)'}")
+          print(f"Latest           : {latest}")
+          print(f"Last commit age  : {age_days:.1f} days")
+          print(f"Update Lambda?   : {should_update}")
+          print(f"Commit version?  : {should_commit}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"should_update={'true' if should_update else 'false'}\n")
+              out.write(f"should_commit={'true' if should_commit else 'false'}\n")
+              out.write(f"latest={latest}\n")
+              out.write(f"current={current}\n")
+          PY
+
+      - name: Setup uv
+        if: steps.check.outputs.should_update == 'true'
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build ARM64 Lambda function.zip
+        if: steps.check.outputs.should_update == 'true'
+        run: |
+          chmod +x run.sh scripts/build_lambda_zip.sh
+          ./scripts/build_lambda_zip.sh
+
+      - name: Configure AWS credentials
+        if: steps.check.outputs.should_update == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update AWS Lambda function code
+        if: steps.check.outputs.should_update == 'true'
+        run: |
+          aws lambda update-function-code \
+            --function-name "${FUNCTION_NAME}" \
+            --zip-file "fileb://dist/function.zip" \
+            --region "${AWS_REGION}" >/dev/null
+          aws lambda wait function-updated-v2 \
+            --function-name "${FUNCTION_NAME}" \
+            --region "${AWS_REGION}"
+
+      - name: Verify live /health endpoint
+        if: steps.check.outputs.should_update == 'true' && secrets.LAMBDA_FUNCTION_URL != ''
+        env:
+          LAMBDA_FUNCTION_URL: ${{ secrets.LAMBDA_FUNCTION_URL }}
+        run: |
+          echo "Live /health after update:"
+          curl -fsSL "${LAMBDA_FUNCTION_URL%/}/health"
+          echo ""
+
+      - name: Record version & keep scheduled workflow active
+        if: steps.check.outputs.should_commit == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          printf "%s\nupdated_at=%s\nchannel=%s\n" \
+            "${{ steps.check.outputs.latest }}" \
+            "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+            "${YTDLP_CHANNEL}" > .ytdlp-version
+
+          git add .ytdlp-version
+          if [ "${{ steps.check.outputs.should_update }}" = "true" ]; then
+            git commit -m "chore: update yt-dlp to ${{ steps.check.outputs.latest }}"
+          else
+            git commit -m "chore: keep auto-update workflow active (yt-dlp ${{ steps.check.outputs.latest }})"
+          fi
+          git push

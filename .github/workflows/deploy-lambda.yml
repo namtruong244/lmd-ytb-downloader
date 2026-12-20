@@ -1,0 +1,74 @@
+name: Deploy AWS Lambda (Full Setup)
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Kênh yt-dlp (stable hoặc nightly)"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - nightly
+      rebuild_ffmpeg:
+        description: "Build và publish lại ffmpeg Lambda Layer"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-aws-lambda
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+      FUNCTION_NAME: ${{ vars.FUNCTION_NAME || 'ios-video-downloader' }}
+      YTDLP_CHANNEL: ${{ github.event.inputs.channel || vars.YTDLP_CHANNEL || 'stable' }}
+      ALLOWED_DOMAINS: ${{ vars.ALLOWED_DOMAINS || 'tiktok.com,tiktokv.com,facebook.com,fb.watch,fb.com' }}
+      MAX_FILE_SIZE_MB: ${{ vars.MAX_FILE_SIZE_MB || '180' }}
+
+    steps:
+      - name: Validate required secrets
+        env:
+          APP_API_KEY: ${{ secrets.APP_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${AWS_SECRET_ACCESS_KEY}" ]; then
+            echo "::error::Thiếu Secret AWS_ACCESS_KEY_ID hoặc AWS_SECRET_ACCESS_KEY trong GitHub Repo Settings."
+            exit 1
+          fi
+          if [ -z "${APP_API_KEY}" ]; then
+            echo "::error::Thiếu Secret APP_API_KEY (khóa bí mật cho iOS Shortcut). Hãy tạo Secret APP_API_KEY trước khi deploy."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy AWS Lambda & Function URL
+        env:
+          API_KEY: ${{ secrets.APP_API_KEY }}
+          COOKIES_B64: ${{ secrets.COOKIES_B64 }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+        run: |
+          chmod +x run.sh scripts/*.sh
+          EXTRA_ARGS=()
+          if [ "${{ github.event.inputs.rebuild_ffmpeg }}" = "true" ]; then
+            EXTRA_ARGS=(--rebuild-ffmpeg)
+          fi
+          ./scripts/deploy_lambda.sh "${EXTRA_ARGS[@]}"

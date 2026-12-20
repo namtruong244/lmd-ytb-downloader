@@ -1,0 +1,20 @@
+[project]
+name = "ios-video-downloader"
+version = "1.0.0"
+description = "Zero-cost AWS Lambda (Response Streaming) backend for downloading Facebook & TikTok videos via iOS Shortcuts"
+requires-python = ">=3.12"
+dependencies = [
+    "starlette>=0.46.0",
+    "uvicorn>=0.34.0",
+    "yt-dlp[default,curl-cffi]>=2026.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
