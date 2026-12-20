@@ -315,12 +315,18 @@ def inspect_media_codecs(file_path: Path, ffmpeg_exe: str) -> tuple[str, str, st
     return (vcodec, vdetails, acodec)
 
 
-def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> tuple[Path, str]:
+def ensure_ios_compatible_mp4(
+    file_path: Path,
+    ffmpeg_location: str | None,
+    *,
+    duration_seconds: float | None = None,
+) -> tuple[Path, str]:
     """Guarantee the output MP4 uses a codec iOS Photos can import (H.264 or hvc1 HEVC + AAC).
 
     - H.264 + AAC (or no audio): untouched (zero overhead).
     - HEVC tagged `hev1` (common on TikTok): fast lossless retag to `hvc1` (~0.2s).
-    - AV1 / VP9 / VP8 (common on Facebook DASH): transcode to H.264 yuv420p + AAC.
+    - AV1 / VP9 / VP8 (common on Facebook DASH): fast multi-core H.264 yuv420p + AAC transcode
+      tuned to beat iOS Shortcuts' 60-second request timeout.
     """
     ffmpeg_exe = resolve_ffmpeg_executable(ffmpeg_location)
     if not ffmpeg_exe:
@@ -335,11 +341,31 @@ def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> t
         return file_path, vcodec
 
     out_path = file_path.with_name("video_ios.mp4")
-    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(file_path)]
+    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", str(file_path)]
 
     if needs_video_transcode:
-        logger.info("Transcoding %s -> h264 (CRF 18) for iOS Photos compatibility", vcodec)
-        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"])
+        # Use `ultrafast` for long AV1/VP9 videos (>= 3 min) to stay safely under iOS Shortcuts' 60s timeout;
+        # use `superfast` CRF 19 for shorter clips for near-lossless sharpness at ~2x speed of `veryfast`.
+        if duration_seconds is not None and duration_seconds >= 180:
+            preset, crf = "ultrafast", "20"
+        else:
+            preset, crf = "superfast", "19"
+        logger.info(
+            "Transcoding %s -> h264 (preset=%s, crf=%s, duration=%ss) for iOS Photos compatibility",
+            vcodec,
+            preset,
+            crf,
+            int(duration_seconds) if duration_seconds else "?",
+        )
+        cmd.extend(
+            [
+                "-c:v", "libx264",
+                "-preset", preset,
+                "-crf", crf,
+                "-pix_fmt", "yuv420p",
+                "-threads", "0",
+            ]
+        )
         target_codec = "h264"
     elif needs_hevc_retag:
         logger.info("Retagging hevc (%s) -> hvc1 for iOS Photos compatibility", vdetails.strip()[:40])
@@ -356,6 +382,7 @@ def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> t
 
     cmd.extend(["-movflags", "+faststart", str(out_path)])
 
+    t0 = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -366,6 +393,7 @@ def ensure_ios_compatible_mp4(file_path: Path, ffmpeg_location: str | None) -> t
         ) from exc
 
     if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        logger.info("ffmpeg iOS compatibility finished in %.2fs -> %s", time.monotonic() - t0, target_codec)
         try:
             file_path.unlink(missing_ok=True)
         except OSError:
@@ -412,7 +440,14 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
                 status_code=422,
             )
 
-        file_path, video_codec = ensure_ios_compatible_mp4(file_path, ffmpeg_location)
+        raw_duration = info.get("duration") if isinstance(info, dict) else None
+        duration_val = float(raw_duration) if isinstance(raw_duration, (int, float)) else None
+
+        file_path, video_codec = ensure_ios_compatible_mp4(
+            file_path,
+            ffmpeg_location,
+            duration_seconds=duration_val,
+        )
 
         size_bytes = file_path.stat().st_size
         if size_bytes == 0:
@@ -428,7 +463,6 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
         platform = detect_platform(url)
         video_id = info.get("id") if isinstance(info, dict) else None
         title = (info.get("title") or "").strip() if isinstance(info, dict) else ""
-        duration = info.get("duration") if isinstance(info, dict) else None
         resolution = str(info.get("resolution") or "").strip() if isinstance(info, dict) else ""
         if not resolution and isinstance(info, dict) and info.get("width") and info.get("height"):
             resolution = f"{info['width']}x{info['height']}"
@@ -440,7 +474,7 @@ def download_video(url: str, settings: Settings) -> DownloadedVideo:
             title=title[:180],
             platform=platform,
             size_bytes=size_bytes,
-            duration_seconds=float(duration) if isinstance(duration, (int, float)) else None,
+            duration_seconds=duration_val,
             video_codec=video_codec,
             resolution=resolution,
         )
