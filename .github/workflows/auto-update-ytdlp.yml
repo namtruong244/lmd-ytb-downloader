@@ -150,10 +150,14 @@ jobs:
             --region "${AWS_REGION}"
 
       - name: Verify live /health endpoint
-        if: steps.check.outputs.should_update == 'true' && secrets.LAMBDA_FUNCTION_URL != ''
+        if: steps.check.outputs.should_update == 'true'
         env:
           LAMBDA_FUNCTION_URL: ${{ secrets.LAMBDA_FUNCTION_URL }}
         run: |
+          if [ -z "${LAMBDA_FUNCTION_URL}" ]; then
+            echo "LAMBDA_FUNCTION_URL secret is not set; skipping /health check."
+            exit 0
+          fi
           echo "Live /health after update:"
           curl -fsSL "${LAMBDA_FUNCTION_URL%/}/health"
           echo ""
